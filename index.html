@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>滑雪大冒险 · 下坡跑酷</title>
+<style>
+  :root{
+    --sky1:#7ec8f0; --sky2:#dff3ff; --panel:rgba(12,32,54,.78); --txt:#fff; --sub:#cfe6f5;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
+  html,body{height:100%;}
+  body{
+    font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif;
+    background:#0a1c2e; color:var(--txt);
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100%; padding:10px;
+  }
+  .wrap{width:100%; max-width:960px; position:relative;}
+  canvas{
+    width:100%; height:auto; display:block; border-radius:18px;
+    box-shadow:0 12px 40px rgba(0,0,0,.45); touch-action:manipulation;
+    background:linear-gradient(var(--sky1),var(--sky2));
+  }
+  .hud{
+    position:absolute; top:14px; left:16px; right:16px; display:flex;
+    justify-content:space-between; font-weight:700; pointer-events:none; text-shadow:0 2px 4px rgba(0,0,0,.35);
+  }
+  .hud .dist{font-size:22px;}
+  .hud .coins{font-size:18px; color:#ffd95a;}
+  .overlay{
+    position:absolute; inset:0; border-radius:18px; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; text-align:center; gap:12px;
+    background:var(--panel); backdrop-filter:blur(3px); padding:24px;
+  }
+  .overlay h1{font-size:30px; letter-spacing:3px;}
+  .overlay p{color:var(--sub); font-size:14px; line-height:1.8; max-width:420px;}
+  .overlay .big{font-size:44px;}
+  .btn{
+    font-family:inherit; border:none; cursor:pointer; border-radius:14px;
+    padding:14px 34px; font-size:17px; font-weight:700; color:#06281f;
+    background:linear-gradient(135deg,#5fd68a,#38c9b6);
+  }
+  .stat-row{display:flex; gap:26px; font-size:15px;}
+  .stat-row b{color:#ffd95a;}
+  .hidden{display:none !important;}
+  .tip{position:absolute; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--sub); pointer-events:none;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+
+  <div class="hud">
+    <div class="dist" id="hudDist">0 m</div>
+    <div class="coins" id="hudCoins">🪙 0</div>
+  </div>
+
+  <div class="overlay" id="menu">
+    <div class="big">⛷️</div>
+    <h1>滑雪大冒险</h1>
+    <p>自动下坡滑行，<b>点一下跳跃</b>，空中按住可后空翻。躲开岩石、松树和雪堆，吃金币；骑上企鹅可短暂免伤加速。身后雪崩紧追，别被追上！</p>
+    <button class="btn" id="startBtn">开始滑雪</button>
+    <p>最高分：<span id="menuBest">0</span> m</p>
+  </div>
+
+  <div class="overlay hidden" id="over">
+    <div class="big">🏁</div>
+    <h2>被雪崩追上啦</h2>
+    <div class="stat-row">
+      <span>距离 <b id="overDist">0</b> m</span>
+      <span>金币 <b id="overCoins">0</b></span>
+    </div>
+    <p>最高分：<b id="overBest">0</b> m</p>
+    <button class="btn" id="retryBtn">再滑一次</button>
+  </div>
+
+  <div class="tip">触屏 / 鼠标点击 = 跳跃 · 按住 = 空翻</div>
+</div>
+
+<script>
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+const $ = id => document.getElementById(id);
+const menu=$('menu'), over=$('over');
+
+// ---------- 地形 ----------
+function terrainY(x){
+  return H*0.66
+    + 34*Math.sin(x*0.0042)
+    + 22*Math.sin(x*0.0113 + 1.7)
+    + 10*Math.sin(x*0.023 + 0.5);
+}
+
+// ---------- 状态 ----------
+let state, player, obstacles, coins, animals, particles, trees, avalanche;
+let cameraX, speed, distance, coinCount, best, spawnX, animalX, holding, invuln, shield, boost, bonusM;
+
+best = parseInt(localStorage.getItem('ski_best')||'0',10);
+$('menuBest').textContent = best;
+
+function reset(){
+  state='menu';
+  cameraX=0; speed=4.2; distance=0; coinCount=0;
+  spawnX=700; animalX=1500;
+  obstacles=[]; coins=[]; animals=[]; particles=[]; trees=[];
+  invuln=0; shield=0; boost=0; bonusM=0; holding=false;
+  avalanche={ gap:320 };
+  player={ x:230, y:terrainY(0), vy:0, grounded:true, rot:0, holdingFlip:false };
+  // 背景树
+  for(let i=0;i<26;i++) trees.push({ x:i*120+Math.random()*60, s:0.6+Math.random()*0.8, p:0.35 });
+  // 环境雪粒
+  for(let i=0;i<70;i++) particles.push({ x:Math.random()*W, y:Math.random()*H, r:1+Math.random()*2, v:0.6+Math.random()*1.4 });
+}
+
+function startGame(){
+  reset();
+  state='playing';
+  menu.classList.add('hidden');
+  over.classList.add('hidden');
+}
+
+// ---------- 生成 ----------
+function spawnAhead(){
+  while(spawnX < cameraX + W + 200){
+    const r=Math.random();
+    if(r<0.34) obstacles.push({ x:spawnX, type:'rock', w:38, h:26 });
+    else if(r<0.62) obstacles.push({ x:spawnX, type:'tree', w:30, h:74 });
+    else obstacles.push({ x:spawnX, type:'mound', w:44, h:12 });
+    // 金币弧线
+    const n=3+Math.floor(Math.random()*3);
+    for(let i=0;i<n;i++){
+      const cx=spawnX-20+i*34;
+      const cy=terrainY(cx)-46-Math.sin(Math.PI*(i/(n-1||1)))*26;
+      coins.push({ x:cx, y:cy, taken:false });
+    }
+    spawnX += 240 + Math.random()*220;
+  }
+  while(animalX < cameraX + W + 200){
+    animals.push({ x:animalX, type:'penguin', w:56, h:40 });
+    animalX += 1400 + Math.random()*900;
+  }
+}
+
+// ---------- 输入 ----------
+function pressDown(){
+  if(state==='menu'){ startGame(); return; }
+  if(state==='over'){ return; }
+  holding=true;
+  if(player.grounded){
+    player.vy=-11.8; player.grounded=false; player.holdingFlip=false;
+  }
+}
+function pressUp(){ holding=false; }
+
+cv.addEventListener('pointerdown', e=>{ e.preventDefault(); pressDown(); });
+window.addEventListener('pointerup', pressUp);
+cv.addEventListener('keydown', e=>{ if(e.code==='Space'){ e.preventDefault(); pressDown(); }});
+cv.addEventListener('keyup', e=>{ if(e.code==='Space'){ e.preventDefault(); pressUp(); }});
+$('startBtn').onclick=startGame;
+$('retryBtn').onclick=startGame;
+
+// ---------- 碰撞 ----------
+function overlap(px,py,pw,ph, ox,oy,ow,oh){
+  return px<ox+ow && px+pw>ox && py<oy+oh && py+ph>oy;
+}
+
+// ---------- 更新 ----------
+function update(){
+  if(state!=='playing') return;
+
+  if(boost>0) boost--;
+  speed = Math.min(4.2 + distance*0.006, 9.5) + (boost>0 ? 1.6 : 0);
+  cameraX += speed;
+  distance = Math.floor(cameraX/40) + bonusM;
+
+  // 玩家物理
+  const px = player.x;
+  const worldX = cameraX + px;
+
+  if(!player.grounded){
+    player.vy += 0.55;
+    player.y += player.vy;
+    if(holding) player.rot += 11;
+    const g = terrainY(worldX);
+    if(player.y >= g){
+      player.y = g; player.grounded=true; player.vy=0;
+      if(player.rot>=300){ bonusM += 5; } // 完整空翻奖励
+      player.rot=0;
+    }
+  } else {
+    player.y = terrainY(worldX);
+  }
+
+  if(invuln>0) invuln--;
+  if(shield>0) shield--;
+
+  spawnAhead();
+
+  const pw=30, ph=44;
+  const pl=px-pw/2, pt=player.y-ph;
+
+  // 障碍
+  for(const o of obstacles){
+    const sy=terrainY(o.x);
+    const ol=o.x-cameraX, ot=sy-o.h;
+    if(overlap(pl,pt,pw,ph, ol,ot,o.w,o.h)){
+      if(shield>0 || invuln>0){
+        o.hit=true; // 撞碎
+      } else {
+        invuln=60;
+        avalanche.gap -= 120;
+        if(avalanche.gap<=0){ return gameOver(); }
+      }
+    }
+  }
+  obstacles=obstacles.filter(o=>!o.hit && o.x-cameraX>-120);
+
+  // 动物坐骑
+  for(const a of animals){
+    const sy=terrainY(a.x);
+    const al=a.x-cameraX;
+    if(overlap(pl,pt,pw,ph, al,sy-a.h,a.w,a.h)){
+      a.got=true; shield=360; boost=300; // 6 秒免伤 + 5 秒提速
+    }
+  }
+  animals=animals.filter(a=>!a.got && a.x-cameraX>-120);
+
+  // 金币
+  for(const c of coins){
+    if(c.taken) continue;
+    const cl=c.x-cameraX;
+    if(Math.abs(cl-px)<26 && Math.abs(c.y-player.y+22)<30){ c.taken=true; coinCount++; }
+  }
+  coins=coins.filter(c=>!c.taken && c.x-cameraX>-80);
+
+  // 雪崩压力
+  avalanche.gap -= 0.11;
+  if(avalanche.gap<=0) return gameOver();
+
+  // 环境雪
+  for(const p of particles){
+    p.y += p.v; p.x -= speed*0.2;
+    if(p.y>H){ p.y=-4; p.x=Math.random()*W; }
+    if(p.x<0) p.x=W;
+  }
+
+  // HUD
+  $('hudDist').textContent=distance+' m';
+  $('hudCoins').textContent='🪙 '+coinCount;
+}
+
+function gameOver(){
+  state='over';
+  if(distance>best){ best=distance; localStorage.setItem('ski_best',best); }
+  $('overDist').textContent=distance;
+  $('overCoins').textContent=coinCount;
+  $('overBest').textContent=best;
+  $('menuBest').textContent=best;
+  over.classList.remove('hidden');
+}
+
+// ---------- 绘制 ----------
+function draw(){
+  ctx.clearRect(0,0,W,H);
+
+  // 天空
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,'#7ec8f0'); sky.addColorStop(1,'#e6f6ff');
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
+
+  // 远山（两层视差）
+  drawRidge(0.18, H*0.5, 90, '#b9d9ee');
+  drawRidge(0.32, H*0.6, 60, '#8fbedd');
+
+  // 背景树
+  for(const t of trees){
+    const tx=t.x-cameraX*t.p;
+    if(tx<-40) continue;
+    drawTree(tx, terrainY(t.x), t.s);
+  }
+
+  // 雪地
+  ctx.beginPath();
+  ctx.moveTo(0,H);
+  for(let sx=0;sx<=W;sx+=8){
+    ctx.lineTo(sx, terrainY(cameraX+sx));
+  }
+  ctx.lineTo(W,H); ctx.closePath();
+  ctx.fillStyle='#f4fbff'; ctx.fill();
+  ctx.strokeStyle='#cfe6f5'; ctx.lineWidth=2; ctx.stroke();
+
+  // 障碍
+  for(const o of obstacles){
+    const sy=terrainY(o.x); const ox=o.x-cameraX;
+    if(o.type==='rock') drawRock(ox,sy,o.w,o.h);
+    else if(o.type==='tree') drawPine(ox,sy,o.w,o.h);
+    else drawMound(ox,sy,o.w,o.h);
+  }
+
+  // 动物
+  for(const a of animals){
+    const sy=terrainY(a.x); drawPenguin(a.x-cameraX, sy);
+  }
+
+  // 金币
+  for(const c of coins){
+    const cl=c.x-cameraX;
+    ctx.beginPath(); ctx.arc(cl,c.y,11,0,Math.PI*2);
+    ctx.fillStyle='#ffd95a'; ctx.fill();
+    ctx.beginPath(); ctx.arc(cl,c.y,6,0,Math.PI*2);
+    ctx.fillStyle='#f2b53a'; ctx.fill();
+  }
+
+  // 玩家
+  drawSkier();
+
+  // 雪崩墙（左侧）
+  const avx = player.x - Math.max(avalanche.gap,0);
+  if(avx>0){
+    ctx.fillStyle='rgba(232,244,252,.95)';
+    ctx.beginPath();
+    ctx.moveTo(0,0);
+    ctx.lineTo(avx,0);
+    for(let y=0;y<=H;y+=30) ctx.lineTo(avx-20*Math.sin(y*0.05),y);
+    ctx.lineTo(0,H); ctx.closePath(); ctx.fill();
+    // 雪浪点
+    ctx.fillStyle='#fff';
+    for(let i=0;i<20;i++){
+      ctx.beginPath();
+      ctx.arc(avx+Math.random()*14, Math.random()*H, 3+Math.random()*5,0,Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // 环境雪粒
+  ctx.fillStyle='rgba(255,255,255,.8)';
+  for(const p of particles){ ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill(); }
+}
+
+function drawRidge(par, base, amp, color){
+  ctx.beginPath(); ctx.moveTo(0,H);
+  for(let sx=0;sx<=W;sx+=10){
+    const wx=cameraX*par+sx;
+    ctx.lineTo(sx, base - Math.abs(Math.sin(wx*0.006))*amp - Math.sin(wx*0.013)*20);
+  }
+  ctx.lineTo(W,H); ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+}
+
+function drawTree(x, gy, s){
+  ctx.fillStyle='#7a5230'; ctx.fillRect(x-3*s, gy-14*s, 6*s, 14*s);
+  ctx.fillStyle='#2f7d5b';
+  for(let i=0;i<3;i++){
+    const w=(26-i*6)*s, h=20*s, by=gy-10*s-i*16*s;
+    ctx.beginPath(); ctx.moveTo(x-w/2,by); ctx.lineTo(x,by-h); ctx.lineTo(x+w/2,by); ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawRock(x, gy, w, h){
+  ctx.fillStyle='#8d99a6';
+  ctx.beginPath();
+  ctx.moveTo(x,gy); ctx.lineTo(x+w*0.15,gy-h); ctx.lineTo(x+w*0.7,gy-h*0.9); ctx.lineTo(x+w,gy);
+  ctx.closePath(); ctx.fill();
+}
+function drawPine(x, gy, w, h){
+  ctx.fillStyle='#7a5230'; ctx.fillRect(x-3,gy-16,6,16);
+  ctx.fillStyle='#1f5f46';
+  for(let i=0;i<3;i++){
+    const ww=(w+14-i*6), hh=h/3;
+    ctx.beginPath(); ctx.moveTo(x-ww/2,gy-i*hh*0.7); ctx.lineTo(x,gy-h-i*hh*0.15); ctx.lineTo(x+ww/2,gy-i*hh*0.7);
+    ctx.closePath(); ctx.fill();
+  }
+}
+function drawMound(x, gy, w, h){
+  ctx.fillStyle='#eef7ff';
+  ctx.beginPath(); ctx.ellipse(x+w/2,gy-h,w/2,h,0,Math.PI,0); ctx.fill();
+}
+function drawPenguin(x, gy){
+  ctx.fillStyle='#2b3138';
+  ctx.beginPath(); ctx.ellipse(x+28,gy-20,20,22,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.ellipse(x+28,gy-16,12,14,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#ffb020';
+  ctx.beginPath(); ctx.moveTo(x+28,gy-22); ctx.lineTo(x+34,gy-19); ctx.lineTo(x+28,gy-16); ctx.closePath(); ctx.fill();
+}
+
+function drawSkier(){
+  const px=player.x, py=player.y;
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate((player.rot||0)*Math.PI/180);
+  if(invuln>0 && shield<=0) ctx.globalAlpha = 0.45; // 受击无敌半透闪烁
+  // 无敌/坐骑 光圈
+  if(shield>0){ ctx.beginPath(); ctx.arc(0,-22,30,0,Math.PI*2); ctx.strokeStyle='rgba(95,214,138,.7)'; ctx.lineWidth=3; ctx.stroke(); }
+  // 滑雪板
+  ctx.strokeStyle='#e5484d'; ctx.lineWidth=4; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(-16,0); ctx.lineTo(18,0); ctx.stroke();
+  // 腿/身体
+  ctx.fillStyle='#235a8a'; ctx.fillRect(-7,-26,15,24);
+  // 头
+  ctx.fillStyle='#f2c9a0'; ctx.beginPath(); ctx.arc(3,-32,9,0,Math.PI*2); ctx.fill();
+  // 帽子
+  ctx.fillStyle='#e5484d'; ctx.beginPath(); ctx.arc(3,-35,9,Math.PI,0); ctx.fill();
+  // 雪杖
+  ctx.strokeStyle='#555'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(-4,-18); ctx.lineTo(-16,-2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6,-18); ctx.lineTo(16,-4); ctx.stroke();
+  ctx.restore();
+}
+
+// ---------- 主循环 ----------
+function loop(){
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+reset();
+loop();
+</script>
+</body>
+</html>
